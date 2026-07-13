@@ -1,12 +1,51 @@
 const Donation = require('../models/Donation');
 const User = require('../models/User');
 const Campaign = require('../models/Campaign');
+const mongoose = require('mongoose');
 const stellarService = require('./stellarService');
 const anchorService = require('./anchorService');
 
+const PUBLIC_DONATION_ERROR = 'Donation could not be processed. Please try again later or contact support.';
+
 class DonationService {
+  sanitizeDonationError(error) {
+    console.error('Donation processing failed:', error);
+    return new Error(PUBLIC_DONATION_ERROR);
+  }
+
+  async markDonationForReconciliation(donationId, transactionResult, error) {
+    try {
+      await Donation.findByIdAndUpdate(donationId, {
+        $set: {
+          transactionHash: transactionResult.hash,
+          status: 'pending',
+          'metadata.reconciliationRequired': true,
+          'metadata.reconciliationReason': error.message
+        }
+      });
+    } catch (reconciliationError) {
+      console.error('Failed to mark donation for reconciliation:', reconciliationError);
+    }
+  }
+
+  async markDonationFailed(donationId, error) {
+    try {
+      await Donation.findByIdAndUpdate(donationId, {
+        $set: {
+          status: 'failed',
+          'metadata.failureReason': error.message
+        }
+      });
+    } catch (failureUpdateError) {
+      console.error('Failed to mark donation as failed:', failureUpdateError);
+    }
+  }
+
   // Process a new donation
   async processDonation(donationData) {
+    let pendingDonation = null;
+    let transactionResult = null;
+
     try {
       const {
         donorId,
@@ -54,17 +93,9 @@ class DonationService {
       // Generate unique memo for tracking
       const memo = stellarService.generateDonationMemo(donorId, creatorId, Date.now());
 
-      // Process the Stellar transaction
-      const transactionResult = await stellarService.sendPayment(
-        donor.getDecryptedSecretKey(),
-        creator.stellarPublicKey,
-        finalAmount,
-        'XLM',
-        memo
-      );
-
-      // Create donation record
-      const donation = new Donation({
+      // Create a durable pending record before moving funds on Stellar.
+      // If a later database step fails, support can reconcile by memo/hash.
+      pendingDonation = new Donation({
         donorId,
         creatorId,
         amount: finalAmount,
@@ -74,9 +105,9 @@ class DonationService {
         exchangeRate,
         message,
         isAnonymous,
-        transactionHash: transactionResult.hash,
+        transactionHash: `pending-${memo}`,
         stellarMemo: memo,
-        status: 'confirmed',
+        status: 'pending',
         processingFee,
         netAmount,
         metadata: {
@@ -84,24 +115,58 @@ class DonationService {
         }
       });
 
-      await donation.save();
+      await pendingDonation.save();
 
-      // Update statistics
-      await this.updateStatistics(donorId, creatorId, finalAmount);
+      // Process the Stellar transaction
+      transactionResult = await stellarService.sendPayment(
+        donor.getDecryptedSecretKey(),
+        creator.stellarPublicKey,
+        finalAmount,
+        'XLM',
+        memo
+      );
 
-      // Update campaign if applicable
-      if (campaignId) {
-        await this.updateCampaignProgress(campaignId, finalAmount);
+      const session = await mongoose.startSession();
+      try {
+        await session.withTransaction(async () => {
+          await Donation.findByIdAndUpdate(
+            pendingDonation._id,
+            {
+              $set: {
+                transactionHash: transactionResult.hash,
+                status: 'confirmed'
+              }
+            },
+            { session, runValidators: true }
+          );
+
+          // Update statistics atomically with donation confirmation.
+          await this.updateStatistics(donorId, creatorId, finalAmount, session);
+
+          // Update campaign if applicable.
+          if (campaignId) {
+            await this.updateCampaignProgress(campaignId, finalAmount, session);
+          }
+        });
+      } catch (commitError) {
+        await this.markDonationForReconciliation(pendingDonation._id, transactionResult, commitError);
+        throw commitError;
+      } finally {
+        session.endSession();
       }
 
       // Return donation with user details
-      const populatedDonation = await Donation.findById(donation._id)
+      const populatedDonation = await Donation.findById(pendingDonation._id)
         .populate('donorId', 'username profile.displayName profile.avatar')
         .populate('creatorId', 'username profile.displayName profile.avatar');
 
       return populatedDonation;
     } catch (error) {
-      throw new Error(`Failed to process donation: ${error.message}`);
+      if (pendingDonation && !transactionResult) {
+        await this.markDonationFailed(pendingDonation._id, error);
+      }
+
+      throw this.sanitizeDonationError(error);
     }
   }
 
@@ -138,7 +203,7 @@ class DonationService {
         }
       };
     } catch (error) {
-      throw new Error(`Failed to get donation history: ${error.message}`);
+      throw new Error('Failed to get donation history');
     }
   }
 
@@ -178,7 +243,7 @@ class DonationService {
 
       return cursor;
     } catch (error) {
-      throw new Error(`Failed to start donation stream: ${error.message}`);
+      throw new Error('Failed to start donation stream');
     }
   }
 
@@ -233,12 +298,12 @@ class DonationService {
         sent: sentStats[0] || { totalAmount: 0, count: 0, averageAmount: 0 }
       };
     } catch (error) {
-      throw new Error(`Failed to get donation statistics: ${error.message}`);
+      throw new Error('Failed to get donation statistics');
     }
   }
 
   // Update user statistics after donation
-  async updateStatistics(donorId, creatorId, amount) {
+  async updateStatistics(donorId, creatorId, amount, session = null) {
     try {
       // Update donor statistics
       await User.findByIdAndUpdate(donorId, {
@@ -246,33 +311,38 @@ class DonationService {
           'statistics.totalDonated': amount,
           'statistics.donationCount': 1
         }
-      });
+      }).session(session);
 
       // Update creator statistics
-      const creator = await User.findById(creatorId);
       const donorCount = await Donation.distinct('donorId', {
         creatorId,
         status: 'confirmed'
-      });
+      }).session(session);
 
       await User.findByIdAndUpdate(creatorId, {
         $inc: {
           'statistics.totalReceived': amount
         },
         'statistics.donorCount': donorCount.length
-      });
+      }).session(session);
     } catch (error) {
+      if (session) {
+        throw error;
+      }
       console.error('Failed to update statistics:', error);
     }
   }
 
   // Update campaign progress
-  async updateCampaignProgress(campaignId, amount) {
+  async updateCampaignProgress(campaignId, amount, session = null) {
     try {
       await Campaign.findByIdAndUpdate(campaignId, {
         $inc: { currentAmount: amount }
-      });
+      }).session(session);
     } catch (error) {
+      if (session) {
+        throw error;
+      }
       console.error('Failed to update campaign progress:', error);
     }
   }
@@ -316,7 +386,7 @@ class DonationService {
 
       return topDonors;
     } catch (error) {
-      throw new Error(`Failed to get top donors: ${error.message}`);
+      throw new Error('Failed to get top donors');
     }
   }
 
@@ -349,7 +419,7 @@ class DonationService {
 
       return { verified: true, donation };
     } catch (error) {
-      throw new Error(`Failed to verify donation: ${error.message}`);
+      throw new Error('Failed to verify donation');
     }
   }
 }
