@@ -79,7 +79,13 @@ const donationSchema = new mongoose.Schema({
     ip: String,
     userAgent: String,
     referrer: String,
-    campaignId: String
+    campaignId: String,
+    failureReason: String,
+    reconciliationRequired: {
+      type: Boolean,
+      default: false
+    },
+    reconciliationReason: String
   },
   createdAt: {
     type: Date,
